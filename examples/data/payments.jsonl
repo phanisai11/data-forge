@@ -1,0 +1,7 @@
+{"txn_id":"T001","amount":"120.50","currency":"USD","ts":"2024-01-01T10:00:00Z","raw_card":"4111111111111111"}
+{"txn_id":"T002","amount":"-5.00","currency":"USD","ts":"2024-01-01T11:00:00Z","raw_card":"5555555555554444"}
+{"txn_id":"T003","amount":"3400.00","currency":"EUR","ts":"2024-01-02T09:30:00Z","raw_card":"378282246310005"}
+{"txn_id":"T004","amount":"bad","currency":"USD","ts":"2024-01-02T12:00:00Z","raw_card":"6011111111111117"}
+{"txn_id":"T001","amount":"120.50","currency":"USD","ts":"2024-01-01T10:00:00Z","raw_card":"4111111111111111"}
+{"txn_id":"T005","amount":"75.25","currency":"JPY","ts":"2024-01-03T08:15:00Z","raw_card":"3530111333300000"}
+{"txn_id":"","amount":"10.00","currency":"USD","ts":"2024-01-03T09:00:00Z","raw_card":"30569309025904"}

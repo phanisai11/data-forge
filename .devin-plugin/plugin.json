@@ -1,0 +1,8 @@
+{
+  "name": "data-forge",
+  "version": "1.0.0",
+  "description": "Declarative ETL pipelines: validate, transform, quality-gate, idempotent load",
+  "skills": ["pipeline-author", "etl-run", "data-quality-audit"],
+  "rules": ["etl-integrity"],
+  "workflows": ["etl-gated-change"]
+}
