@@ -21,6 +21,13 @@ sinks) + end-to-end runner tests with tmp dirs + one shipped-example E2E.
 | TC-R2 | sources | csv DictReader | string records |
 | TC-R3 | sources | missing file + retry attempts=2 | SourceError after retries |
 | TC-R4 | sources | stdin JSONL | parsed records |
+| TC-R5 | sources | glob multi-file + annotate | merged rows w/ lineage |
+| TC-R6 | sources | .jsonl.gz | decompressed records |
+| TC-R7 | sources | http cursor pagination (local server) | all pages, state.done |
+| TC-R8 | sources | http incremental | cursor persisted to state/ |
+| TC-R9 | quality | streaming run_checks on iterator | per-check verdicts |
+| TC-R10 | runner | quality gate + spill staging | completed, spill cleaned |
+| TC-R11 | runner | quality abort | failed_quality, no sink, spill kept |
 | TC-T1 | transforms | filter→dedup→derive→sort→select chain | exact ordered output |
 | TC-T2 | transforms | aggregate sum/count by group | per-group totals |
 | TC-T3 | transforms | lookup join prefix | matched fields, unmatched absent |

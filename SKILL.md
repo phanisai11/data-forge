@@ -15,7 +15,10 @@ PYTHONPATH=src python -m pytest tests -q
 
 ## Writing a pipeline
 
-1. `source`: `{type: jsonl|json|csv|stdin, path, retry:{attempts,backoff_ms}}`
+1. `source`: `{type: jsonl|json|csv|stdin|glob|http, path|pattern|url,
+   retry:{attempts,backoff_ms}}` — http supports `pagination`
+   (cursor/offset/none), `auth` (bearer/header/basic via *_env vars),
+   `incremental:true` for cursor resume; glob merges files w/ annotate
 2. `schema`: field specs — `type` (string/number/integer/boolean/timestamp/json),
    `required`, `default`, `min`, `max`, `pattern`, `enum`, `coerce`;
    `extra: allow|drop|forbid`

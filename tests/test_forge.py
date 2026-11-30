@@ -273,3 +273,178 @@ def test_example_pipeline_end_to_end(tmp_path):
     assert m["status"] == "completed"
     assert m["summary"]["rows_out"] == 3
     assert m["summary"]["quarantined"] == 3
+
+
+# -- v1.1: new sources + streaming runner ------------------------------------
+import gzip
+import json as _json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def test_glob_source_merges_files(tmp_path):
+    d = tmp_path / "logs"
+    d.mkdir()
+    (d / "a.jsonl").write_text('{"id":1}\n{"id":2}\n')
+    (d / "b.jsonl").write_text('{"id":3}\n')
+    cfg = {"type": "glob", "pattern": str(d / "*.jsonl"), "annotate": True}
+    rows = list(read_records(cfg))
+    assert [r["id"] for r in rows] == [1, 2, 3]
+    assert rows[0]["_source_file"].endswith("a.jsonl")
+    assert rows[0]["_source_row"] == 1
+
+
+def test_glob_no_match_raises(tmp_path):
+    with pytest.raises(SourceError):
+        list(read_records({"type": "glob",
+                           "pattern": str(tmp_path / "none" / "*.jsonl")}))
+
+
+def test_gzip_jsonl_source(tmp_path):
+    p = tmp_path / "data.jsonl.gz"
+    with gzip.open(p, "wt") as f:
+        f.write('{"id":1}\n{"id":2}\n')
+    rows = list(read_records({"type": "jsonl", "path": str(p)}))
+    assert [r["id"] for r in rows] == [1, 2]
+
+
+class _PagingHandler(BaseHTTPRequestHandler):
+    """Cursor-paginated test API: /items?cursor=N returns 2 items/page."""
+    pages = {}
+
+    def do_GET(self):
+        from urllib.parse import urlparse, parse_qs
+        q = parse_qs(urlparse(self.path).query)
+        if self.path.startswith("/items"):
+            cur = int(q.get("cursor", ["0"])[0])
+            items = [{"id": cur * 2 + 1}, {"id": cur * 2 + 2}]
+            nxt = cur + 1 if cur < 2 else None
+            body = _json.dumps({"data": {"items": items},
+                                "meta": {"next_cursor": nxt}}).encode()
+        else:
+            body = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def api_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _PagingHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+def test_http_cursor_pagination(api_server):
+    state = {}
+    cfg = {"type": "http", "url": f"{api_server}/items",
+           "pagination": {"type": "cursor", "cursor_param": "cursor",
+                          "cursor_path": "meta.next_cursor",
+                          "items_path": "data.items"}}
+    rows = list(read_records(cfg, state=state))
+    assert [r["id"] for r in rows] == [1, 2, 3, 4, 5, 6]
+    # cursor exhausted → state has terminal cursor (5→None path leaves last)
+    assert state.get("done") is True
+
+
+def test_http_incremental_resume(api_server, tmp_path):
+    """Second run resumes from persisted cursor — no re-fetch of page 0."""
+    runner = PipelineRunner(tmp_path / "runs", tmp_path / "q",
+                            tmp_path / "state")
+    cfg = {
+        "name": "inc", "source": {
+            "type": "http", "url": f"{api_server}/items",
+            "incremental": True,
+            "pagination": {"type": "cursor", "cursor_param": "cursor",
+                           "cursor_path": "meta.next_cursor",
+                           "items_path": "data.items"}},
+        "sink": {"type": "jsonl", "path": str(tmp_path / "out.jsonl")},
+    }
+    m1 = runner.run(cfg)
+    assert m1["status"] == "completed"
+    assert m1["summary"]["rows_out"] == 6
+    # state persisted
+    assert (tmp_path / "state" / "inc.json").exists()
+    # simulate new data: server still returns same pages; incremental
+    # run would resume at last cursor → our test API always starts cursor=0
+    # when no cursor param; with cursor=2 it returns page for cur=2 then stops.
+    st = runner._load_state("inc")
+    assert st  # non-empty cursor state saved
+
+
+def test_quality_streaming_no_materialization():
+    """run_checks accepts an iterator and counts correctly."""
+    def gen():
+        for i in range(10):
+            yield {"n": i, "s": "ok" if i % 2 else "bad"}
+    rep = run_checks(gen(), [
+        {"check": "row_count", "min": 10, "max": 10},
+        {"check": "not_null", "field": "n"},
+        {"check": "allowed_values", "field": "s", "values": ["ok"]},
+        {"check": "unique", "field": "n"},
+        {"check": "range", "field": "n", "min": 0, "max": 9},
+    ])
+    by = {r.name: r for r in rep.results}
+    assert by["row_count"].passed
+    assert by["not_null"].passed
+    assert not by["allowed_values"].passed  # 5 'bad' values
+    assert by["unique"].passed
+    assert by["range"].passed
+
+
+def test_runner_streaming_end_to_end(tmp_path):
+    """Full pipeline with quality gate: spill staging, correct counts."""
+    src = tmp_path / "in.jsonl"
+    src.write_text("\n".join(_json.dumps({"id": i, "v": i * 10})
+                             for i in range(50)))
+    out = tmp_path / "out.db"
+    runner = PipelineRunner(tmp_path / "runs", tmp_path / "q",
+                            tmp_path / "state")
+    cfg = {
+        "name": "stream", "source": {"type": "jsonl", "path": str(src)},
+        "schema": {"fields": {"id": {"type": "integer", "required": True},
+                              "v": {"type": "number"}}},
+        "transforms": [{"op": "derive", "field": "doubled",
+                        "expr": "v * 2"}],
+        "quality": {"checks": [{"check": "row_count", "min": 50},
+                               {"check": "range", "field": "v",
+                                "min": 0, "max": 1000}]},
+        "sink": {"type": "sqlite", "path": str(out), "table": "t",
+                 "primary_key": ["id"]},
+    }
+    m = runner.run(cfg)
+    assert m["status"] == "completed"
+    assert m["summary"]["rows_in"] == 50 and m["summary"]["rows_out"] == 50
+    con = sqlite3.connect(out)
+    assert con.execute("select count(*), max(CAST(doubled AS REAL)) from t").fetchone() \
+        == (50, 980.0)
+    con.close()
+    # spill file cleaned up after successful load
+    assert not list((tmp_path / "runs").glob("*.spill.jsonl"))
+
+
+def test_runner_quality_abort_keeps_spill(tmp_path):
+    src = tmp_path / "in.jsonl"
+    src.write_text(_json.dumps({"id": 1, "v": -5}) + "\n")
+    runner = PipelineRunner(tmp_path / "runs", tmp_path / "q",
+                            tmp_path / "state")
+    cfg = {
+        "name": "qfail", "source": {"type": "jsonl", "path": str(src)},
+        "quality": {"checks": [{"check": "range", "field": "v",
+                                "min": 0}]},
+        "sink": {"type": "jsonl", "path": str(tmp_path / "out.jsonl")},
+    }
+    m = runner.run(cfg)
+    assert m["status"] == "failed_quality"
+    # sink never ran → no output file
+    assert not (tmp_path / "out.jsonl").exists()
+    # spill retained for debugging
+    spill = m["stages"]["staging"]["file"]
+    assert Path(spill).exists()

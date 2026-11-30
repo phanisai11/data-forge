@@ -1,4 +1,4 @@
-# PRD — data-forge v1.0
+# PRD — data-forge v1.1
 
 ## 1. Architecture
 
@@ -22,7 +22,7 @@ typed values (`amount > 0` compares numbers, not strings).
 |---|---|
 | `expr.py` | Safe AST evaluator: arithmetic, comparison, logic, ternary; missing fields → None |
 | `schema.py` | FieldSpec (type/required/default/min/max/pattern/enum/coerce) + violation reporting |
-| `sources.py` | jsonl/json/csv/stdin readers; retry w/ exponential backoff on transient errors |
+| `sources.py` | jsonl/json/csv/stdin + **glob** (multi-file merge, `_source_file` lineage) + **http** (paginated REST: cursor/offset/none, bearer/header/basic auth via env, gzip responses, Retry-After honoring, per-page retry); transparent `.gz`; incremental cursors via runner state |
 | `transforms.py` | 10 composable ops; aggregate + lookup join; per-op bound generator helpers |
 | `quality.py` | row_count, unique, not_null, allowed_values, range; severity error/warn |
 | `sink.py` | SqliteSink (PK upsert, batched, retry) + JsonlSink |
@@ -50,8 +50,15 @@ typed values (`amount > 0` compares numbers, not strings).
 ## 4. Non-functional
 
 - **NFR-1** Pure stdlib — zero dependencies, runs anywhere Python 3.9+.
-- **NFR-2** Bounded memory for transforms (generator chain); source list
-  materialization is the documented ceiling (streaming sources = v2).
+- **NFR-2** Bounded memory end-to-end: extract→validate→transform are lazy
+  generator stages; quality checks stream in one pass; when checks are
+  configured, transformed records spill to `<run>.spill.jsonl` (staging)
+  so `on_fail: abort` still gates before load with O(1) memory. Only
+  inherently materializing ops (sort/dedup/aggregate groups) hold data —
+  proportional to their output, documented.
+- **NFR-2b** Incremental ingest: `source.incremental: true` + http
+  pagination persists cursor/offset in `state/<name>.json` after each
+  completed run; next run resumes where the last stopped.
 - **NFR-3** Retry only transient errors: OSError, SourceError, sqlite3 —
   data errors never retry.
 - **NFR-4** Deterministic output: same input + config → same table state.

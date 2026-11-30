@@ -33,6 +33,8 @@ def main(argv=None) -> int:
     r.add_argument("config", help="pipeline JSON config path")
     r.add_argument("--run-dir", default="runs")
     r.add_argument("--quarantine-dir", default="quarantine")
+    r.add_argument("--state-dir", default="state",
+                   help="incremental cursor/offset state for http sources")
     r.add_argument("--if-changed", action="store_true",
                    help="skip when input hash matches last completed run")
     r.add_argument("--json", action="store_true", help="emit manifest JSON")
@@ -54,7 +56,8 @@ def main(argv=None) -> int:
     if args.cmd == "run":
         try:
             cfg = load_config(args.config)
-            runner = PipelineRunner(args.run_dir, args.quarantine_dir)
+            runner = PipelineRunner(args.run_dir, args.quarantine_dir,
+                                    args.state_dir)
             m = runner.run(cfg, config_path=args.config,
                            if_changed=args.if_changed)
         except PipelineError as e:

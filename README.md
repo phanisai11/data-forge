@@ -28,7 +28,9 @@ PYTHONPATH=src python -m forge run cfg.json --if-changed                  # skip
 ```json
 {
   "name": "payments-etl",
-  "source": {"type": "jsonl|json|csv|stdin", "path": "...",
+  "source": {"type": "jsonl|json|csv|stdin|glob|http", "path": "...",
+    // http: {"url","pagination":{type:cursor|offset|none,...},"auth":{...},"incremental":true}
+    // glob: {"pattern":"logs/**/*.jsonl","annotate":true}
              "retry": {"attempts": 3, "backoff_ms": 100}},
   "schema": {"extra": "allow|drop|forbid",
              "fields": {"amount": {"type": "number", "required": true,
@@ -60,6 +62,10 @@ comparisons, `and/or/not`, ternary `x if c else y`, missing fields → `None`
 
 - **Idempotent loads** — SQLite sink upserts by primary key; rerunning the
   same input yields identical table state (verified: count stays 3).
+- **Streaming pipeline** — lazy generator stages; quality gates spill to
+  disk (staging) instead of materializing; `unique` check is O(distinct).
+- **Incremental ingest** — http sources resume from `state/<name>.json`
+  cursors; `--state-dir` configurable.
 - **`--if-changed`** — sha256 of config+source skips no-op reruns.
 - **Quarantine, don't drop silently** — schema violations land in
   `quarantine/<run_id>.jsonl` with per-field violation reasons.
@@ -76,7 +82,7 @@ comparisons, `and/or/not`, ternary `x if c else y`, missing fields → `None`
 |---|---|
 | JSON config | dbt models / Dagster assets / Prefect flows |
 | SQLite sink | Snowflake/BigQuery/Postgres sink plugins |
-| File sources | S3/Kafka/Kinesis connectors |
+| File/REST sources | S3 (via presigned-URL http)/Kafka/Kinesis connectors |
 | Manifest JSONL | OpenLineage events → Marquez/DataHub |
 | Quarantine JSONL | Dead-letter queue + replay tool |
 

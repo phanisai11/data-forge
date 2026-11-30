@@ -1,8 +1,20 @@
 """Pipeline runner: source → transforms → schema → quality → sink → manifest.
 
+Memory model (production-grade):
+  - extract/validate/transform are lazy generator stages — records flow
+    one at a time, never materialized as a list.
+  - quality checks run in a single streaming pass (see quality.py).
+  - When quality checks are configured, transformed records are spilled
+    to a temp JSONL (staging) so the gate can abort BEFORE load without
+    holding the dataset in memory; on pass the sink streams the spill.
+  - With no quality checks the pipeline is fully streaming end-to-end.
+
 Idempotency: sink upserts by primary key, so re-running the same input
 produces identical table state. `input_hash` (sha256 of canonical config +
 source bytes) is recorded in the manifest; `--if-changed` skips no-op runs.
+
+Incremental ingest: http sources with `incremental: true` resume from the
+cursor/offset persisted in `state/<name>.json` after the last completed run.
 """
 from __future__ import annotations
 
@@ -11,7 +23,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from .quality import run_checks
 from .schema import Schema
@@ -43,14 +55,42 @@ def _input_hash(cfg: dict, cfg_path: Optional[str]) -> str:
     return h.hexdigest()
 
 
+def _counting(it: Iterator[dict], counter: dict) -> Iterator[dict]:
+    for r in it:
+        counter["n"] += 1
+        yield r
+
+
 class PipelineRunner:
     def __init__(self, run_dir: str | Path = "runs",
-                 quarantine_dir: str | Path = "quarantine"):
+                 quarantine_dir: str | Path = "quarantine",
+                 state_dir: str | Path = "state"):
         self.run_dir = Path(run_dir)
         self.quarantine_dir = Path(quarantine_dir)
+        self.state_dir = Path(state_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
 
+    # -- incremental state ---------------------------------------------------
+    def _state_path(self, name: str) -> Path:
+        return self.state_dir / f"{name}.json"
+
+    def _load_state(self, name: str) -> dict:
+        p = self._state_path(name)
+        if p.exists():
+            try:
+                return json.loads(p.read_text())
+            except json.JSONDecodeError:
+                return {}
+        return {}
+
+    def _save_state(self, name: str, state: dict) -> None:
+        state = {k: v for k, v in state.items() if k != "done"}
+        state["updated_at"] = time.time()
+        self._state_path(name).write_text(json.dumps(state, indent=2))
+
+    # -- main -----------------------------------------------------------------
     def run(self, config: dict, config_path: Optional[str] = None,
             if_changed: bool = False,
             stdin_text: Optional[str] = None) -> dict:
@@ -74,56 +114,77 @@ class PipelineRunner:
             "input_hash": input_hash, "started_at": t0,
             "stages": {}, "quarantined": 0,
         }
+        src_cfg = dict(config.get("source") or {})
+        incremental = bool(src_cfg.get("incremental"))
+        state = self._load_state(name) if incremental else {}
+        spill_path: Optional[Path] = None
 
         try:
-            # -- extract --------------------------------------------------
+            # -- extract (lazy) -------------------------------------------
             ts = time.time()
-            raw = read_records(config.get("source") or {},
-                               stdin_text=stdin_text)
-            records = list(raw)
+            extract_n = {"n": 0}
+            raw = _counting(
+                read_records(src_cfg, stdin_text=stdin_text, state=state),
+                extract_n)
             manifest["stages"]["extract"] = {
-                "rows": len(records), "ms": _ms(ts)}
+                "rows": "streaming", "ms": _ms(ts)}
 
-            # -- validate (raw records: coerce types, quarantine bad) ------
+            # -- validate (streaming: coerce, quarantine bad rows) --------
             ts = time.time()
             schema = Schema.from_dict(config.get("schema") or {})
-            clean, quarantined = [], []
-            for r in records:
-                rec, viols = schema.validate(r)
-                if viols:
-                    quarantined.append({"record": r,
-                                        "violations": [v.as_dict()
-                                                       for v in viols]})
-                else:
-                    clean.append(rec)
-            if quarantined:
-                qpath = self.quarantine_dir / f"{run_id}.jsonl"
-                with open(qpath, "w", encoding="utf-8") as f:
-                    for q in quarantined:
-                        f.write(json.dumps(q, default=str) + "\n")
-            manifest["stages"]["validate"] = {
-                "rows": len(clean), "quarantined": len(quarantined),
-                "ms": _ms(ts)}
-            manifest["quarantined"] = len(quarantined)
-            manifest["quarantine_file"] = str(
-                self.quarantine_dir / f"{run_id}.jsonl") \
-                if quarantined else None
+            qpath = self.quarantine_dir / f"{run_id}.jsonl"
+            qfile = None
+            val_n = {"n": 0}
+            q_n = {"n": 0}
 
-            # -- transform -------------------------------------------------
-            ts = time.time()
-            records = list(apply_transforms(iter(clean),
-                                            config.get("transforms") or []))
-            manifest["stages"]["transform"] = {
-                "rows": len(records), "ms": _ms(ts)}
+            def _validated():
+                nonlocal qfile
+                for r in raw:
+                    rec, viols = schema.validate(r)
+                    if viols:
+                        q_n["n"] += 1
+                        if qfile is None:
+                            qfile = open(qpath, "w", encoding="utf-8")
+                        qfile.write(json.dumps(
+                            {"record": r,
+                             "violations": [v.as_dict() for v in viols]},
+                            default=str) + "\n")
+                    else:
+                        val_n["n"] += 1
+                        yield rec
 
-            # -- quality ----------------------------------------------------
-            ts = time.time()
+            clean = _validated()
+
+            # -- transform (lazy chain) ------------------------------------
+            ts_t = time.time()
+            tx = apply_transforms(iter(clean),
+                                  config.get("transforms") or [])
+
+            # -- quality + staging ------------------------------------------
+            # With checks configured: spill transformed records to disk in a
+            # single pass that also computes the checks — bounded memory and
+            # the gate still aborts before any load happens.
             qcfg = config.get("quality") or {}
             checks = qcfg.get("checks", []) if isinstance(qcfg, dict) \
                 else qcfg
             on_fail = qcfg.get("on_fail", "abort") \
                 if isinstance(qcfg, dict) else "abort"
-            qreport = run_checks(records, checks)
+            ts = time.time()
+            load_source = tx
+            if checks:
+                spill_path = self.run_dir / f"{run_id}.spill.jsonl"
+                tx_n = {"n": 0}
+                with open(spill_path, "w", encoding="utf-8") as sf:
+                    for rec in _counting(tx, tx_n):
+                        sf.write(json.dumps(rec, default=str) + "\n")
+                # checks consume the spill (a file, cheap to re-iterate)
+                def _spill_rows():
+                    with open(spill_path, encoding="utf-8") as sf:
+                        for line in sf:
+                            yield json.loads(line)
+                qreport = run_checks(_spill_rows(), checks)
+            else:
+                qreport = run_checks(iter(()), [])
             manifest["stages"]["quality"] = {
                 "passed": qreport.passed, "ms": _ms(ts),
                 "checks": qreport.as_dict()["results"]}
@@ -131,6 +192,11 @@ class PipelineRunner:
                 manifest["status"] = "failed_quality"
                 manifest["error"] = "quality gate failed: " + ", ".join(
                     r.name for r in qreport.errors)
+                if spill_path:
+                    manifest["stages"]["staging"] = {
+                        "file": str(spill_path), "rows": tx_n.get("n")}
+                self._finish_extract_quarantine(manifest, extract_n,
+                                                val_n, q_n, qfile)
                 self._write_manifest(manifest)
                 return manifest
 
@@ -139,19 +205,36 @@ class PipelineRunner:
             sink_cfg = config.get("sink") or {"type": "jsonl",
                                               "path": "out.jsonl"}
             sink = self._make_sink(sink_cfg)
-            result = sink.load(iter(records))
+            out_n = {"n": 0}
+            if spill_path:
+                def _spill_iter():
+                    with open(spill_path, encoding="utf-8") as sf:
+                        for line in sf:
+                            yield json.loads(line)
+                result = sink.load(_counting(_spill_iter(), out_n))
+            else:
+                result = sink.load(_counting(iter(load_source), out_n))
             if hasattr(sink, "close"):
                 sink.close()
             manifest["stages"]["load"] = {**result, "ms": _ms(ts)}
+            if spill_path and spill_path.exists():
+                spill_path.unlink()
 
+            self._finish_extract_quarantine(manifest, extract_n, val_n,
+                                            q_n, qfile)
+            manifest["stages"]["transform"] = {
+                "rows": out_n["n"], "ms": _ms(ts_t)}
             manifest["status"] = "completed"
             manifest["summary"] = {
-                "rows_in": manifest["stages"]["extract"]["rows"],
-                "rows_out": len(records),
-                "quarantined": len(quarantined),
+                "rows_in": extract_n["n"],
+                "rows_out": out_n["n"],
+                "quarantined": q_n["n"],
                 "quality_passed": qreport.passed,
                 "wall_ms": _ms(t0),
             }
+            if incremental and state:
+                self._save_state(name, state)
+                manifest["state"] = {k: v for k, v in state.items()}
         except Exception as e:  # noqa: BLE001
             manifest["status"] = "failed"
             manifest["error"] = f"{type(e).__name__}: {e}"
@@ -162,6 +245,20 @@ class PipelineRunner:
         return manifest
 
     # -- internals ---------------------------------------------------------
+    def _finish_extract_quarantine(self, manifest, extract_n, val_n,
+                                   q_n, qfile) -> None:
+        """Flush stage counts + quarantine file handle after consumption."""
+        manifest["stages"]["extract"]["rows"] = extract_n["n"]
+        manifest["stages"]["validate"] = {
+            "rows": val_n["n"], "quarantined": q_n["n"]}
+        manifest["quarantined"] = q_n["n"]
+        if qfile is not None:
+            qfile.close()
+            manifest["quarantine_file"] = str(
+                self.quarantine_dir / f"{manifest['run_id']}.jsonl")
+        else:
+            manifest["quarantine_file"] = None
+
     def _make_sink(self, cfg: dict):
         stype = cfg.get("type", "jsonl")
         if stype == "sqlite":
