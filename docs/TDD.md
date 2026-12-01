@@ -4,7 +4,7 @@
 
 Unit tests per module (expr safety, schema coercion, transforms, quality,
 sinks) + end-to-end runner tests with tmp dirs + one shipped-example E2E.
-24 tests, all offline, pure stdlib.
+32 tests, all offline, pure stdlib.
 
 ## Test cases
 

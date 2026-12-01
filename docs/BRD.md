@@ -46,7 +46,7 @@ retries with backoff; run manifests; history/quarantine inspection.
 - Rerun produces identical table state (idempotent upsert verified).
 - `--if-changed` skips no-op reruns via input hash.
 - Quality gate failure → `failed_quality` status, no partial load.
-- 24 tests green covering expr safety, transforms, sinks, runner E2E.
+- 32 tests green covering expr safety, transforms, sinks, runner E2E.
 
 ## 6. Risks
 

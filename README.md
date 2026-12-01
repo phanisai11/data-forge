@@ -86,4 +86,4 @@ comparisons, `and/or/not`, ternary `x if c else y`, missing fields → `None`
 | Manifest JSONL | OpenLineage events → Marquez/DataHub |
 | Quarantine JSONL | Dead-letter queue + replay tool |
 
-Tests: `PYTHONPATH=src python -m pytest tests -q` (24 tests).
+Tests: `PYTHONPATH=src python -m pytest tests -q` (32 tests).
